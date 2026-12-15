@@ -1,9 +1,9 @@
--- NGShield v0.9 / Community Clans Visuals: frame-level equipment checks.
+-- AnvilCommunityHeraldry v0.9: frame-level equipment checks.
 -- Config: config.lua. Family tags still come from the game by PlayerUniqueID.
 local applied, reported, failedAssets = {}, {}, {}
 local knownPlayers = {}
 local loading, mapGeneration = false, 0
-local function log(s) print('[NGShield] ' .. tostring(s) .. '\n') end
+local function log(s) print('[AnvilCommunityHeraldry] ' .. tostring(s) .. '\n') end
 local function once(key, s)
     if not reported[key] then reported[key] = true; log(s) end
 end
@@ -309,6 +309,6 @@ local frameOK, frameError = pcall(LoopInGameThreadAfterFrames, 1, function()
 end)
 if frameOK then log('Per-frame equipment checks active; family discovery remains periodic.')
 else log('Per-frame equipment checks unavailable: ' .. tostring(frameError)) end
-log('v0.9 Community Clans Visuals loaded; config=' .. tostring(configFile)
+log('v0.9 AnvilCommunityHeraldry loaded; config=' .. tostring(configFile)
     .. '; ' .. (enabled and 'ON' or 'OFF') .. '; tags=' .. table.concat(cfg.tags, ', ')
     .. '; Ctrl+F9 reloads, Ctrl+F10 restores/disables.')

@@ -1,4 +1,4 @@
--- NGShield / Community Clans Visuals v0.7 settings.
+-- AnvilCommunityHeraldry v0.7 settings.
 -- Save this file as UTF-8. Ctrl+F9 reloads the configuration and retries material loading.
 -- Ctrl+F10 disables material changes and restores the original materials.
 -- Use in-game family tags, not player name tags. Tags are case-sensitive: NG differs from ng.
