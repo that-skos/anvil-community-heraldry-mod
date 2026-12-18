@@ -1,5 +1,5 @@
--- AnvilCommunityHeraldry v0.9: frame-level equipment checks.
--- Config: config.lua. Family tags still come from the game by PlayerUniqueID.
+-- AnvilCommunityHeraldry v0.10.0: frame-level equipment checks.
+-- Config: config.lua. Refresh tags from Nearby Players and the family window.
 local applied, reported, failedAssets = {}, {}, {}
 local knownPlayers = {}
 local loading, mapGeneration = false, 0
@@ -41,7 +41,6 @@ if not cfg then
 end
 local enabled = cfg.enabled
 local familyReader = require('family_tags').new(valid, identity)
-if not familyReader.supported then log(familyReader.reason) end
 
 local function loadMaterial(objectPath)
     -- No UObject wrappers retained between callbacks; the engine/GC owns assets.
@@ -95,13 +94,40 @@ local function restore(component, record)
     current = component:GetMaterial(record.slot)
     return not valid(current) or identity(current) ~= record.materialID
 end
-local function releaseRecord(key, record, component)
+-- Correlate changes within a map without printing player names, IDs or object paths.
+local traces, serial, scan = {}, 0, 0
+local function traceTag(key, id, tag, source, reason, detail, playerPath)
+    local t = traces[key]
+    if t and t.id ~= id then
+        log(t.token .. ' tracking ended: identity changed')
+        traces[key], t = nil, nil
+    end
+    if not t then
+        if not tag then return end
+        serial = serial + 1
+        t = {token='P' .. serial, id=id}
+        traces[key] = t
+    end
+    t.scan, t.path = scan, playerPath
+    local current = tag and (cfg.clans[tag] and '[' .. tag .. ']' or 'unconfigured') or 'none'
+    local state = current .. ' via ' .. (source or reason or 'unknown') .. ' ' .. (detail or '')
+    if state ~= t.state then
+        log(t.token .. ' tag ' .. (t.current or 'none') .. ' -> ' .. state)
+        t.state, t.current = state, current
+    end
+    t.reason = not tag and (detail or reason) or not cfg.clans[tag] and 'unconfigured tag' or nil
+end
+local function releaseRecord(key, record, component, why)
     local ok, done = pcall(function()
         component = component or StaticFindObject(record.componentPath)
         if not valid(component) then return true end
         return restore(component, record)
     end)
-    if ok and done then applied[key] = nil
+    if ok and done then
+        applied[key] = nil
+        if cfg.log_applied then
+            log(record.token .. ' released ' .. record.rule .. ' reason=' .. why)
+        end
     elseif not ok then once('restore:' .. key, 'Restoration deferred: ' .. tostring(done)) end
 end
 local function applyRule(component, mesh, rule, target, tag, member, field, seen, playerID)
@@ -113,7 +139,9 @@ local function applyRule(component, mesh, rule, target, tag, member, field, seen
     if record and (record.generation ~= mapGeneration or record.target ~= target
         or record.originalPath ~= rule.original or record.kind ~= rule.kind
         or record.meshID ~= identity(mesh) or not valid(current) or identity(current) ~= record.materialID) then
-        releaseRecord(key, record, component)
+        local why = record.target ~= target and 'replacement changed'
+            or record.meshID ~= identity(mesh) and 'mesh changed' or 'material or rule changed'
+        releaseRecord(key, record, component, why)
         record = applied[key]
         current = component:GetMaterial(rule.slot)
     end
@@ -121,7 +149,8 @@ local function applyRule(component, mesh, rule, target, tag, member, field, seen
     local material = loadMaterial(target)
     if not material then return end
     -- Record before SetMaterial so a partial/throwing setter is recoverable.
-    applied[key] = {componentPath=path(component), componentID=componentID, playerID=playerID,
+    local token = traces[playerID] and traces[playerID].token or 'untracked'
+    applied[key] = {token=token, rule=rule.id, componentPath=path(component), componentID=componentID, playerID=playerID,
         meshID=identity(mesh), kind=rule.kind, slot=rule.slot,
         originalPath=path(current), target=target, materialID=identity(material), generation=mapGeneration}
     component:SetMaterial(rule.slot, material)
@@ -130,14 +159,16 @@ local function applyRule(component, mesh, rule, target, tag, member, field, seen
         error('SetMaterial did not apply ' .. target)
     end
     if cfg.log_applied then
-        log('Applied game family [' .. tag .. '] to ' .. member .. ' / ' .. field
+        log(token .. ' Applied game family [' .. tag .. '] / ' .. field
             .. ' / slot ' .. rule.slot .. ' -> ' .. target)
     end
 end
 local function update(onlyPlayer, fast)
     if loading then return end
     for key, record in pairs(applied) do
-        if not enabled or record.generation ~= mapGeneration then releaseRecord(key, record) end
+        if not enabled or record.generation ~= mapGeneration then
+            releaseRecord(key, record, nil, enabled and 'map changed' or 'disabled')
+        end
     end
     if not enabled then return end
     local ownerID = onlyPlayer and identity(onlyPlayer)
@@ -153,7 +184,18 @@ local function update(onlyPlayer, fast)
         end
     else
         players = onlyPlayer and {onlyPlayer} or (FindAllOf('VisPlayer') or {})
-        if not onlyPlayer then knownPlayers = {} end
+        if not onlyPlayer then
+            knownPlayers = {}
+            scan = scan + 1
+            local ok, nearbyOK, rosterOK = pcall(familyReader.scan, familyReader, players)
+            if not ok then
+                familyReader:reset()
+                once('scan-error', 'Player lookup failed. Retrying on the next scan.')
+            else
+                if not nearbyOK then once('nearby-error', 'Nearby Players read failed. Retrying.') end
+                if not rosterOK then once('roster-error', 'Family roster unavailable. Retrying.') end
+            end
+        end
     end
     for _, player in ipairs(players) do
         if live(player) then
@@ -163,7 +205,7 @@ local function update(onlyPlayer, fast)
                 local member = player.SimPlayerDataComponent.PlayerName:ToString():match('^%s*(.-)%s*$')
                 local playerPath = path(player)
                 local uniqueID = tostring(player.SimPlayerDataComponent.PlayerUniqueID)
-                local tag, reason
+                local tag, reason, source, detail
                 if fast then
                     local cached = knownPlayers[playerPath]
                     if not cached or cached.uniqueID ~= uniqueID or cached.member ~= member then
@@ -173,7 +215,8 @@ local function update(onlyPlayer, fast)
                     tag = cached.tag
                 else
                     knownPlayers[playerPath] = nil
-                    tag, reason = familyReader:tag(player.SimPlayerDataComponent.PlayerUniqueID, member)
+                    tag, reason, source, detail = familyReader:tag(player, player.SimPlayerDataComponent.PlayerUniqueID, member)
+                    traceTag(identity(player), uniqueID, tag, source, reason, detail, playerPath)
                 end
                 if tag ~= nil then knownCount = knownCount + 1
                 else once('family:' .. tostring(reason), 'Family lookup pending: ' .. tostring(reason)) end
@@ -214,10 +257,24 @@ local function update(onlyPlayer, fast)
     end
     -- Covers removed rules, unknown tags, pooled components and missing players.
     for key, record in pairs(applied) do
-        if (not ownerID or record.playerID == ownerID) and not seen[key] then releaseRecord(key, record) end
+        if (not ownerID or record.playerID == ownerID) and not seen[key] then
+            local t = traces[record.playerID]
+            local why = not t and 'no tracked player' or t.scan ~= scan and 'player not scanned'
+                or t.reason or (fast and not knownPlayers[t.path] and 'cached player unavailable')
+                or 'equipment or rule no longer matched'
+            releaseRecord(key, record, nil, why)
+        end
+    end
+    if not fast and not onlyPlayer then
+        for key, t in pairs(traces) do
+            if t.scan ~= scan then
+                log(t.token .. ' tracking ended: player absent or unreadable')
+                traces[key] = nil
+            end
+        end
     end
     if playerCount > 0 then
-        if knownCount == 0 then once('no-data', 'Waiting for game family data by player ID; no nickname fallback.')
+        if knownCount == 0 then once('no-data', 'Waiting for confirmed tags. Open Nearby Players or the family window.')
         elseif matchedCount == 0 then once('no-tags', 'No configured game family tags nearby: ' .. table.concat(cfg.tags, ', '))
         else once('tags-found', 'Configured game family detected; material replacement active.') end
     end
@@ -264,7 +321,6 @@ RegisterKeyBind(Key.F9, {ModifierKey.CONTROL}, function()
         knownPlayers = {}
         enabled = cfg.enabled
         failedAssets, reported = {}, {}
-        familyReader:reset()
         log('Config reloaded; ' .. (enabled and 'ON' or 'OFF') .. '; game family tags: ' .. table.concat(cfg.tags, ', '))
         run()
     end)
@@ -280,6 +336,7 @@ end)
 RegisterLoadMapPreHook(function()
     loading = true
     knownPlayers = {}
+    traces = {}
     mapGeneration = mapGeneration + 1
     failedAssets, reported = {}, {}
     familyReader:reset()
@@ -309,6 +366,6 @@ local frameOK, frameError = pcall(LoopInGameThreadAfterFrames, 1, function()
 end)
 if frameOK then log('Per-frame equipment checks active; family discovery remains periodic.')
 else log('Per-frame equipment checks unavailable: ' .. tostring(frameError)) end
-log('v0.9 AnvilCommunityHeraldry loaded; config=' .. tostring(configFile)
+log('v0.10.0 AnvilCommunityHeraldry loaded; config=' .. tostring(configFile)
     .. '; ' .. (enabled and 'ON' or 'OFF') .. '; tags=' .. table.concat(cfg.tags, ', ')
-    .. '; Ctrl+F9 reloads, Ctrl+F10 restores/disables.')
+    .. '; Open Nearby Players or the family window. Ctrl+F9 reloads, Ctrl+F10 restores/disables.')
